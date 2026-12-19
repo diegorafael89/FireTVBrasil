@@ -23,6 +23,12 @@
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:padding="16dp" android:textColor="#FFD54F" android:textSize="16sp"
             android:text="Carregando canais..." />
+        <TextView
+            android:id="@+id/hint"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:paddingStart="16dp" android:paddingEnd="16dp" android:paddingBottom="12dp"
+            android:textColor="#B0BEC5" android:textSize="14sp"
+            android:text="Segure OK (ou aperte Menu) num canal para defini-lo como principal ★" />
         <ListView
             android:id="@+id/list"
             android:layout_width="match_parent" android:layout_height="match_parent"

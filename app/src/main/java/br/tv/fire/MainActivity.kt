@@ -11,6 +11,7 @@ import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.ListView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -26,12 +27,20 @@ data class Channel(val name: String, val group: String, val url: String)
 
 class MainActivity : Activity() {
 
-    // Lista pública do projeto iptv-org (GitHub) - canais do Brasil
-    private val playlistUrl = "https://iptv-org.github.io/iptv/countries/br.m3u"
+    // Fontes das listas (GitHub). A principal é o iptv-org (o 2º endereço é reserva);
+    // as extras só acrescentam canais que a principal não tem (ex.: Pluto TV).
+    private val mainSources = listOf(
+        "https://raw.githubusercontent.com/iptv-org/iptv/master/streams/br.m3u",
+        "https://iptv-org.github.io/iptv/countries/br.m3u"
+    )
+    private val extraSources = listOf(
+        "https://raw.githubusercontent.com/brito219/iptv-brasil/main/brasil.m3u"
+    )
 
-    // Endereço da CNN Brasil usado se a lista não puder ser baixada ou não trouxer a CNN
-    private val cnnFallback = Channel(
-        "CNN Brasil", "News", "https://d25usgadhphvwi.cloudfront.net/hls/main.m3u8"
+    // CNN Brasil: usadas se a lista não puder ser baixada e como fontes reserva uma da outra
+    private val cnnFallbacks = listOf(
+        Channel("CNN Brasil (1080p)", "News", "https://d25usgadhphvwi.cloudfront.net/hls/main.m3u8"),
+        Channel("CNN Brasil (720p)", "News", "https://cdn-6.nxplay.com.br/CNN_BRASIL/index.m3u8")
     )
 
     private lateinit var panel: View
@@ -46,7 +55,10 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
 
     private var current: Channel? = null
-    private var cnnCandidates: List<Channel> = emptyList()
+    private var cnnCandidates: List<Channel> = cnnFallbacks
+    private var generation = 0
+    @Volatile private var mainChannel: Channel? = null
+    private var loadedOnce = false
     private var retry = 0
     private var restartPending = false
     private var lastPos = -1L
@@ -66,6 +78,9 @@ class MainActivity : Activity() {
         adapter = ArrayAdapter(this, R.layout.item_channel, names)
         list.adapter = adapter
         list.setOnItemClickListener { _, _, pos, _ -> play(channels[pos]) }
+        // Segurar OK num canal da lista o define como canal principal
+        list.setOnItemLongClickListener { _, _, pos, _ -> setMain(channels[pos]); true }
+        mainChannel = loadMain()
 
         player = ExoPlayer.Builder(this).build().also { p ->
             p.setWakeMode(C.WAKE_MODE_NETWORK)
@@ -88,55 +103,138 @@ class MainActivity : Activity() {
         }
 
         // Inicia imediatamente na CNN (sem esperar a verificação da lista inteira)
-        play(cnnFallback)
+        // Abre direto no canal principal escolhido (padrão: CNN Brasil)
+        play(mainChannel ?: cnnFallbacks.first())
         loadChannels()
         handler.postDelayed(watchdog, WATCHDOG_MS)
     }
 
-    private fun isCnn(ch: Channel) = ch.name.contains("cnn", ignoreCase = true)
+    // ---------- Canal principal (escolhido pelo usuário) ----------
+
+    private fun loadMain(): Channel? {
+        val sp = getSharedPreferences("tv", MODE_PRIVATE)
+        val url = sp.getString("main_url", null) ?: return null
+        return Channel(sp.getString("main_name", null) ?: "Canal principal", "", url)
+    }
+
+    // O canal marcado com ★: o escolhido pelo usuário ou, sem escolha (ou se for CNN), a CNN Brasil
+    private fun mainUrl(): String =
+        mainChannel?.takeIf { !isCnn(it) }?.url ?: cnnCandidates.first().url
+
+    private fun display(ch: Channel) = if (ch.url == mainUrl()) "★ ${ch.name}" else ch.name
+
+    private fun syncNames() {
+        names.clear()
+        channels.mapTo(names) { display(it) }
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun setMain(ch: Channel) {
+        mainChannel = ch
+        getSharedPreferences("tv", MODE_PRIVATE).edit()
+            .putString("main_name", ch.name).putString("main_url", ch.url).apply()
+        channels.removeAll { it.url == ch.url }
+        channels.add(0, ch)
+        syncNames()
+        list.setSelection(0)
+        Toast.makeText(this, "★ ${ch.name} agora é o canal principal", Toast.LENGTH_LONG).show()
+    }
+
+    // Topo da lista: o principal primeiro; depois CNN e GloboNews (se não forem o principal)
+    private fun buildTop(cnn: List<Channel>, globoNews: List<Channel>, all: List<Channel>): List<Channel> {
+        val defaults = listOf(cnn.first()) + globoNews
+        val saved = mainChannel
+        if (saved == null || isCnn(saved)) return defaults
+        val fresh = all.firstOrNull { it.url == saved.url } ?: saved
+        return listOf(fresh) + defaults.filter { it.url != saved.url }
+    }
+
+    private val cnnRegex = Regex("cnn\\s*brasil", RegexOption.IGNORE_CASE)
+    private fun isCnn(ch: Channel) = cnnRegex.containsMatchIn(ch.name)
 
     private fun isGloboNews(ch: Channel) =
         ch.name.replace(" ", "").contains("globonews", ignoreCase = true)
 
+    private fun download(url: String): List<Channel> = try {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 10_000; c.readTimeout = 20_000
+        c.inputStream.bufferedReader().use { parse(it.readText()) }
+    } catch (e: Exception) { emptyList() }
+
+    private fun fetchAll(): List<Channel> {
+        val main = mainSources.asSequence().map { download(it) }.firstOrNull { it.isNotEmpty() }
+            ?: emptyList()
+        val extra = extraSources.flatMap { download(it) }
+        return (main + extra).distinctBy { it.url }
+    }
+
+    // Baixa a lista, mantém CNN em 1º e GloboNews em 2º e verifica o resto.
+    // Repete sozinho a cada 6h (2 min se falhar) sem mexer no canal que está tocando.
     private fun loadChannels() {
+        val gen = ++generation
         Thread {
-            val all = try {
-                parse(URL(playlistUrl).openStream().bufferedReader().readText())
-            } catch (e: Exception) {
-                runOnUiThread {
-                    status.text = "Erro ao baixar a lista: ${e.message} (tocando CNN direto)"
-                }
+            val all = fetchAll()
+            if (all.isEmpty()) {
+                runOnUiThread { if (gen == generation) status.text = "Sem acesso à lista; nova tentativa em 2 min" }
+                handler.postDelayed({ loadChannels() }, RETRY_LIST_MS)
                 return@Thread
             }
+            handler.postDelayed({ loadChannels() }, REFRESH_MS)
+            val isFirst = !loadedOnce
+            loadedOnce = true
 
-            // Canais fixos no topo da lista: 1º CNN, 2º GloboNews (entram sem validação;
-            // o player já tem reconexão automática)
-            val cnn = all.filter { isCnn(it) }
-                .sortedByDescending { it.name.contains("brasil", true) }
-                .ifEmpty { listOf(cnnFallback) }
+            // 1080p primeiro; as fontes de reserva (fixas) entram no fim da fila de failover
+            val cnn = (all.filter { isCnn(it) }.sortedByDescending { it.name.contains("1080") } + cnnFallbacks)
+                .distinctBy { it.url }
             val globoNews = all.filter { isGloboNews(it) }.take(1)
             val rest = all.filterNot { isCnn(it) || isGloboNews(it) }
+
             runOnUiThread {
+                if (gen != generation) return@runOnUiThread
                 cnnCandidates = cnn
-                (cnn.take(1) + globoNews + cnn.drop(1)).forEach { channels.add(it); names.add(it.name) }
-                adapter.notifyDataSetChanged()
-                // Só troca se a fonte for diferente da que já está tocando (evita reiniciar)
-                if (current?.url != cnn.first().url) play(cnn.first()) else current = cnn.first()
+                if (isFirst) {
+                    val top = buildTop(cnn, globoNews, all)
+                    channels.clear()
+                    channels.addAll(top)
+                    syncNames()
+                    // Só troca se a fonte for diferente da que já está tocando (evita reiniciar)
+                    if (current?.url != top.first().url) play(top.first()) else current = top.first()
+                }
             }
 
             val total = rest.size
             val done = AtomicInteger(0)
+            val verified = java.util.Collections.synchronizedSet(HashSet<String>())
+
+            // Ao terminar, remonta a lista na ordem original: CNN, GloboNews, demais ativos
+            val finish = {
+                runOnUiThread {
+                    if (gen == generation) {
+                        val top = buildTop(cnn, globoNews, all)
+                        val topUrls = top.map { it.url }.toHashSet()
+                        channels.clear()
+                        channels.addAll(top)
+                        rest.filter { it.url in verified && it.url !in topUrls }.forEach { channels.add(it) }
+                        syncNames()
+                        status.text = "${channels.size} canais ativos"
+                    }
+                }
+            }
+            if (total == 0) { finish(); return@Thread }
+
             val pool = Executors.newFixedThreadPool(16)
             rest.forEach { ch ->
-                pool.submit {
+                pool.execute {
+                    if (gen != generation) { return@execute }
                     val ok = isAlive(ch.url)
+                    if (ok) verified.add(ch.url)
                     val n = done.incrementAndGet()
+                    if (n == total) { finish(); return@execute }
                     runOnUiThread {
-                        if (ok) {
-                            channels.add(ch); names.add(ch.name); adapter.notifyDataSetChanged()
-                        }
-                        status.text = if (n == total) "${channels.size} canais ativos"
-                        else "Verificando $n/$total - ${channels.size} ativos"
+                        if (gen != generation) return@runOnUiThread
+                        // Na 1ª carga os canais aparecem aos poucos; nas atualizações a lista só troca no fim
+                        if (ok && isFirst && channels.none { it.url == ch.url }) { channels.add(ch); syncNames() }
+                        status.text = "Verificando $n/$total - ${verified.size} ativos"
                     }
                 }
             }
@@ -242,7 +340,9 @@ class MainActivity : Activity() {
 
     private fun zap(step: Int) {
         if (channels.isEmpty()) return
-        val idx = channels.indexOfFirst { it.url == current?.url }
+        var idx = channels.indexOfFirst { it.url == current?.url }
+        // Fonte reserva da CNN (não aparece na lista) conta como a posição da CNN
+        if (idx < 0 && current?.let { isCnn(it) } == true) idx = 0
         val next = if (idx < 0) 0 else Math.floorMod(idx + step, channels.size)
         val ch = channels[next]
         play(ch)
@@ -273,6 +373,12 @@ class MainActivity : Activity() {
                     if (event?.repeatCount == 0) zap(-1); return true
                 }
             }
+        }
+        // Com a lista aberta, Menu define o canal selecionado como principal
+        if (panel.visibility == View.VISIBLE && keyCode == KeyEvent.KEYCODE_MENU) {
+            val pos = list.selectedItemPosition
+            if (pos in channels.indices) setMain(channels[pos])
+            return true
         }
         if (panel.visibility != View.VISIBLE &&
             (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER ||
@@ -306,5 +412,7 @@ class MainActivity : Activity() {
     private companion object {
         const val WATCHDOG_MS = 10_000L
         const val STALL_MS = 25_000L
+        const val REFRESH_MS = 6 * 60 * 60 * 1000L
+        const val RETRY_LIST_MS = 2 * 60 * 1000L
     }
 }
